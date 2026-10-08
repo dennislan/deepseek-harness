@@ -1,0 +1,4 @@
+{
+  "meta.title": "Pomodoro Timer",
+  "meta.description": "A minimal Pomodoro timer with focus / short break / long break modes, a persistent sidebar button, and a floating card to adjust durations and auto-cycle."
+}
