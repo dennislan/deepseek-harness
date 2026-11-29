@@ -138,6 +138,30 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // 用浏览器系统自带的 Web Audio 合成一段短促的双音提示，无需任何音频文件。
+    function chime() {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ac = new AC();
+        [880, 1174.66].forEach((freq, i) => {
+          const osc = ac.createOscillator();
+          const gain = ac.createGain();
+          osc.frequency.value = freq;
+          osc.connect(gain);
+          gain.connect(ac.destination);
+          const at = ac.currentTime + i * 0.18;
+          gain.gain.setValueAtTime(0.25, at);
+          gain.gain.exponentialRampToValueAtTime(0.001, at + 0.35);
+          osc.start(at);
+          osc.stop(at + 0.35);
+        });
+        setTimeout(() => { ac.close().catch(() => {}); }, 1200);
+      } catch (error) {
+        // 无音频设备或自动播放被拦截时静默跳过，计时流程不受影响。
+      }
+    }
+
     /** Drives the countdown; mounted once inside the always-present docklet entry. */
     function TimerEngine() {
       const { running } = useStore();
@@ -151,6 +175,7 @@ window.__ModuleLoader__.load({
           const tick = () => {
             const sec = Math.floor((Date.now() - startTs) / 1000);
             if (sec >= total) {
+              chime();
               const next = mode === 'focus' ? (round % 4 === 3 ? 'long' : 'short') : 'focus';
               store.set({
                 mode: next,
