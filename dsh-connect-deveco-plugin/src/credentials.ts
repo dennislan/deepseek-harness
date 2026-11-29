@@ -63,6 +63,12 @@ export interface DevecoCredential {
   readonly timestampMs?: number
   /** Account facts parsed from the token when it is a readable JWT. */
   readonly account?: DevecoAccount
+  /**
+   * Expiry of this token in epoch milliseconds, when the source document
+   * declares one: `auth.json` records the opaque chat token's expiry in its
+   * `expires` field, and a JWT-shaped token carries `exp` in its payload.
+   */
+  readonly expiresAtMs?: number
 }
 
 /** Non-secret account facts decoded from a JWT-shaped access token. */
@@ -357,16 +363,19 @@ interface CredentialCandidate {
   readonly envelope: SealedEnvelope
   /** Document `timeStamp` in milliseconds, when present. */
   readonly timestampMs?: number
+  /** Declared token expiry in epoch milliseconds, when the document records one. */
+  readonly expiresAtMs?: number
 }
 
 /**
  * Collect the sealed token envelopes from both stores.
  *
- * `auth.json` nests the envelope under `deveco.access`; `token.enc` is the
- * envelope itself. A document that is absent or malformed is skipped rather
- * than fatal, because a stale second store must not mask a usable first one —
- * but a store that exists and cannot be read at all is reported, so a genuine
- * permissions problem does not look like "not logged in".
+ * `auth.json` nests the envelope under `deveco.access` and records the token's
+ * expiry under `deveco.expires`; `token.enc` is the envelope itself. A
+ * document that is absent or malformed is skipped rather than fatal, because a
+ * stale second store must not mask a usable first one — but a store that
+ * exists and cannot be read at all is reported, so a genuine permissions
+ * problem does not look like "not logged in".
  *
  * @param paths - credential file locations.
  * @param env - filesystem facts.
@@ -380,10 +389,15 @@ async function collectCandidates(paths: DevecoPaths, env: DevecoEnvironment): Pr
   if (authRaw !== undefined) {
     const document = parseJson(authRaw, authPath)
     const deveco = readNested(document, ['deveco'])
-    const access = readNested(deveco, ['access'])
-    const envelope = asEnvelope(access)
+    const envelope = asEnvelope(readNested(deveco, ['access']))
     if (envelope !== undefined) {
-      candidates.push({ path: authPath, envelope, ...(envelope.timeStamp !== undefined ? { timestampMs: envelope.timeStamp } : {}) })
+      const expiresAtMs = readNumber(readNested(deveco, ['expires']))
+      candidates.push({
+        path: authPath,
+        envelope,
+        ...(envelope.timeStamp !== undefined ? { timestampMs: envelope.timeStamp } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      })
     }
   }
 
@@ -443,7 +457,7 @@ export async function resolveCredential(
   const searched: string[] = []
   let dek: Buffer | undefined
 
-  const open = async (path: string, envelope: SealedEnvelope, timestampMs?: number): Promise<DevecoCredential> => {
+  const open = async (path: string, envelope: SealedEnvelope, timestampMs?: number, expiresAtMs?: number): Promise<DevecoCredential> => {
     dek ??= await unwrapDataKey(paths.configDir, env)
     const plaintext = openEnvelope(envelope, dek, `access token (${path})`)
     const token = plaintext.toString('utf8').trim()
@@ -451,10 +465,13 @@ export async function resolveCredential(
       throw new DevecoCredentialError('EMPTY_TOKEN', `DevEco Code credential at ${path} decrypted to an empty token`, [path])
     }
     const account = decodeAccount(token)
+    const jwtExpiry = account?.expiresAtMs
     return {
       accessToken: token,
       sourcePath: path,
       ...(timestampMs !== undefined ? { timestampMs } : {}),
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      ...(jwtExpiry !== undefined && expiresAtMs === undefined ? { expiresAtMs: jwtExpiry } : {}),
       ...(account !== undefined ? { account } : {}),
     }
   }
@@ -466,11 +483,13 @@ export async function resolveCredential(
       throw new DevecoCredentialError('NOT_LOGGED_IN', `DevEco Code credential file not found: ${options.authFile}`, searched)
     }
     const document = parseJson(raw, options.authFile)
-    const envelope = asEnvelope(readNested(document, ['deveco', 'access'])) ?? asEnvelope(document)
+    const deveco = readNested(document, ['deveco'])
+    const envelope = asEnvelope(readNested(deveco, ['access'])) ?? asEnvelope(document)
     if (envelope === undefined) {
       throw new DevecoCredentialError('UNREADABLE', `DevEco Code credential file holds no token envelope: ${options.authFile}`, searched)
     }
-    return open(options.authFile, envelope, envelope.timeStamp)
+    const expiresAtMs = readNumber(readNested(deveco, ['expires']))
+    return open(options.authFile, envelope, envelope.timeStamp, expiresAtMs)
   }
 
   const candidates = await collectCandidates(paths, env)
@@ -486,7 +505,8 @@ export async function resolveCredential(
   const failures: string[] = []
   for (const candidate of candidates) {
     try {
-      return await open(candidate.path, candidate.envelope, candidate.timestampMs)
+      const expiresAtMs = candidate.expiresAtMs
+      return await open(candidate.path, candidate.envelope, candidate.timestampMs, expiresAtMs)
     } catch (error) {
       // A stale or rotated store failing is expected while another candidate
       // may still succeed, so each failure is retained for the final report
@@ -499,6 +519,59 @@ export async function resolveCredential(
     `No DevEco Code credential could be decrypted. ${failures.join(' | ')}`,
     searched,
   )
+}
+
+/**
+ * Read the JWT the CLI uses to rotate its session, from
+ * `<configDir>/token.enc` or an explicitly configured credential document.
+ *
+ * The chat token stores hold different material: `auth.json` carries the
+ * opaque bearer token the gateway accepts, while `token.enc` carries the
+ * longer-lived JWT whose exchange returns a fresh chat token. The two must not
+ * be confused, so this reader exists beside {@link resolveCredential} rather
+ * than widening it.
+ *
+ * @param env - filesystem and platform facts.
+ * @param options - optional explicit credential path or directory overrides.
+ * @returns the JWT and its declared expiry, when the document holds one.
+ */
+export async function resolveJwtCredential(
+  env: DevecoEnvironment = processEnvironment(),
+  options: ResolveCredentialOptions = {},
+): Promise<{ jwtToken: string; sourcePath: string; expiresAtMs?: number }> {
+  const paths = options.paths ?? defaultDevecoPaths(env.homeDir)
+  const tokenPath = options.authFile ?? join(paths.configDir, 'token.enc')
+  const raw = await env.readTextFile(tokenPath)
+  if (raw === undefined) {
+    throw new DevecoCredentialError('NOT_LOGGED_IN', `DevEco Code JWT credential file not found: ${tokenPath}`, [tokenPath])
+  }
+  const document = parseJson(raw, tokenPath)
+  const deveco = readNested(document, ['deveco'])
+  const envelope = asEnvelope(readNested(deveco, ['access'])) ?? asEnvelope(document)
+  if (envelope === undefined) {
+    throw new DevecoCredentialError('UNREADABLE', `DevEco Code credential file holds no token envelope: ${tokenPath}`, [tokenPath])
+  }
+  const dek = await unwrapDataKey(paths.configDir, env)
+  const plaintext = openEnvelope(envelope, dek, `JWT token (${tokenPath})`)
+  const jwtToken = plaintext.toString('utf8').trim()
+  if (jwtToken.length === 0) {
+    throw new DevecoCredentialError('EMPTY_TOKEN', `DevEco Code credential at ${tokenPath} decrypted to an empty token`, [tokenPath])
+  }
+  const expiresAtMs = readNumber(readNested(deveco, ['expires'])) ?? decodeAccount(jwtToken)?.expiresAtMs
+  return {
+    jwtToken,
+    sourcePath: tokenPath,
+    ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+  }
+}
+
+/**
+ * Read one numeric document property.
+ * @param value - the node to read.
+ * @returns the number, or `undefined` when the node is not a finite number.
+ */
+function readNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 /**

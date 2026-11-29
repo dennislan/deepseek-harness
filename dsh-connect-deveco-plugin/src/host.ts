@@ -23,9 +23,10 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { DevecoAdapter } from './adapter.ts'
 import { DEFAULT_BASE_URL } from './api.ts'
-import { resolveCredential, processEnvironment } from './credentials.ts'
-import type { DevecoCredential, DevecoEnvironment } from './credentials.ts'
+import { processEnvironment } from './credentials.ts'
+import type { DevecoEnvironment } from './credentials.ts'
 import { discoverCatalog, invalidateCatalog } from './catalog.ts'
+import { createTokenSource } from './token-source.ts'
 
 /** Provider route this plugin registers on `ctx.llm`. */
 export const PROVIDER = 'deveco'
@@ -173,17 +174,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   const resolved = resolveConfig(config)
   const { env, authFile, paths } = credentialEnvironment(resolved)
 
-  /** Cache one resolved credential for the current request only. */
-  const resolveToken = async (): Promise<string> => {
-    const credential: DevecoCredential = await resolveCredential(env, {
-      ...(authFile !== undefined ? { authFile } : {}),
-      ...(paths !== undefined ? { paths } : {}),
-    })
-    return credential.accessToken
-  }
+  const tokenSource = createTokenSource({
+    ...(env !== undefined ? { env } : {}),
+    baseUrl: resolved.baseUrl,
+    ...(authFile !== undefined ? { authFile } : {}),
+    ...(paths !== undefined && paths.dataDir !== undefined ? { dataDir: paths.dataDir } : {}),
+    ...(paths !== undefined && paths.configDir !== undefined ? { configDir: paths.configDir } : {}),
+    requestTimeoutMs: resolved.requestTimeoutMs,
+    onWarning: message => ctx.logger.warn(`dsh-connect-deveco: ${message}`),
+  })
 
   const catalog = discoverCatalog({
-    resolveToken,
+    resolveToken: tokenSource.resolveToken,
     baseUrl: resolved.baseUrl,
     ttlMs: resolved.catalogTtlMs,
     timeoutMs: resolved.requestTimeoutMs,
@@ -194,7 +196,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const adapter = new DevecoAdapter({
     registryKey: PROVIDER,
     displayName: resolved.displayName,
-    resolveToken,
+    resolveToken: tokenSource.resolveToken,
+    forceRefresh: tokenSource.forceRefresh,
     listCatalog: () => catalog.list(),
     baseUrl: resolved.baseUrl,
     onWarning: message => ctx.logger.warn(`dsh-connect-deveco: ${message}`),
@@ -229,8 +232,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 }
 
 export { DevecoAdapter } from './adapter.ts'
-export { resolveCredential, fingerprint, processEnvironment } from './credentials.ts'
+export { resolveCredential, resolveJwtCredential, fingerprint, processEnvironment } from './credentials.ts'
 export type { DevecoCredential, DevecoAccount, DevecoEnvironment } from './credentials.ts'
+export { refreshAccessToken, isTokenRejectedError, DevecoRefreshError, JWT_TOKEN_CHECK_PATH } from './refresh.ts'
+export type { RefreshedToken } from './refresh.ts'
+export { createTokenSource, TOKEN_EXPIRY_MARGIN_MS } from './token-source.ts'
+export type { TokenSource, TokenSourceOptions } from './token-source.ts'
 export { fetchModelCatalog, parseModelCatalog, streamChat, DevecoApiError, DEFAULT_BASE_URL } from './api.ts'
 export type { DevecoModel, ChatRequest, ChatStreamChunk } from './api.ts'
 export { createReasoningSplitter } from './reasoning.ts'

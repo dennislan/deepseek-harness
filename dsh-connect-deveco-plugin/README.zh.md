@@ -1,5 +1,8 @@
 # dsh-connect-deveco
 
+> **版本 v1.0.0 · 2026-11-24 · Developed by Dennis**
+> 图标：[DevEco Studio](./icon.webp)
+
 把本机已安装并登录的 **DevEco Code** CLI（`deveco`）所提供的模型接入
 **DeepSeek Harness**，让 harness 会话可以直接调用 `GLM-5.3`、`GLM-5.1`、
 `Qwen3_VL_235B_A22B_Instruct`。
@@ -29,6 +32,15 @@ OpenAI 兼容端点，也没有暴露这样的端点，因此插件就是双向�
 维护第二份会话状态。磁盘上的凭据就是 `deveco` 自己在用的那一份，因此直接读取
 可以让插件走一等公民的 HTTP 通路，链路里不再有 CLI。
 
+**token 过期通过网关刷新，而不是重跑 CLI。** `deveco providers login` 是交互式
+的浏览器 OAuth 流程，没有无头模式，无法自动化。可以自动化的是 CLI 自己在会话
+token 过期时执行的交换：把 `token.enc` 里更长寿命的 JWT 以 `refresh: true` 与
+`jwtToken` 请求头发送到 `GET /authrouter/auth/api/jwToken/check`，网关返回新的
+对话 token。插件在存储的 token 过期或被网关拒绝时自动执行该交换；刷新结果只保
+存在内存中——CLI 的存储仍是权威，因此手动执行 `deveco providers login` 依然会在
+下一次调用时生效。只有 JWT 本身被拒（会话已注销）才需要人工介入；错误信息会指出
+`deveco providers login` 是修复方式。
+
 **适配器只支持流式。** 网关会直接拒绝非流式请求（`400 ... "argument stream is
 false"`），所以不存在可回退的非流式路径，也没有实现。
 
@@ -51,10 +63,12 @@ CLI 用两层 AES-256-GCM 信封存放凭据。每一层都是一个 JSON 文档
 有两个细节很容易出错，需要特别注意：
 
 - DEK 层把密文字段命名为 `encryptedDek`，而不是 `ciphertext`。两种写法都兼容。
-- **两个 token 存储可能互相矛盾。** 在本插件开发所用的机器上，`token.enc`
-  里的 token 被网关以 `4016 invalid accessToken` 拒绝，而 `auth.json` 里的
-  是可用的。因此读取逻辑会解密所有候选文件，并按 `timeStamp` 取**最新**的一个，
-  而不是盲目相信先找到的那个文件。
+- **两个 token 存储存放的是不同材料。** `token.enc` 存放长寿命的 JWT（供刷新
+  交换使用的会话 token），而 `auth.json` 存放网关接受的不透明对话 token 及其
+  `expires` 时刻（签发后约 30 分钟）。在本插件开发所用的机器上，`token.enc`
+  里的对话 token 还曾同时被网关以 `4016 invalid accessToken` 拒绝，而
+  `auth.json` 里的是可用的。因此读取逻辑会解密所有候选文件，并按 `timeStamp`
+  取**最新**的一个，而不是盲目相信先找到的那个文件；JWT 则由刷新路径单独读取。
 
 Node 的 `createDecipheriv` 类型是基类 `Decipher`，没有 `setAuthTag`；GCM 必须
 调用它，所以代码只在那一处收窄为 `DecipherGCM`，而不是整体放宽类型。
@@ -93,7 +107,28 @@ Node 的 `createDecipheriv` 类型是基类 `Decipher`，没有 `setAuthTag`；G
   工具、而不是把该轮当作已完成回答的原因。
 - **失败是带内传递的。** 网关在 HTTP 200 内部报告错误——既可能是
   `{"errorCode":...}` 响应体，也可能是 SSE 的 `event: error` 帧。两者都会被识别
-  并抛出；仅检查 `response.ok` 会静默地把它们当成空目录或空回复。
+  并抛出；仅检查 `response.ok` 会静默地把它们当成空目录或空回复。流式路由对被拒
+  token 的回答是**纯 JSON 而非事件流**（HTTP 200、`content-type:
+  application/json`、`errorCode 4016`），适配器将其归类为认证失败，并用刷新后的
+  token 重试一次。
+
+### token 刷新
+
+`src/token-source.ts` 的供给路径为每个请求解析 token：
+
+1. 记忆化的 token 距声明过期时间还有 30 秒以上时，直接使用。
+2. 否则读取存储中最新的可用凭据；仍然新鲜就直接使用。
+3. 否则用 `token.enc` 里的 JWT 在网关的刷新路由执行交换。交换成功则记忆化并
+   使用；交换失败则回退到存储中的（已过期）token，让瞬时网关故障退化为刷新前的
+   行为，而不是硬失败。
+
+当网关以带内的 `4016`/`5002` 拒绝某个请求时，适配器调用一次 `forceRefresh`，
+用新 token 重发请求。**刷新后的 token 仍被拒绝**则说明会话本身已失效；此时错误
+信息会提示操作者运行 `deveco providers login`。
+
+刷新结果只保存在内存中。CLI 的存储仍是权威：在终端里登录会在下一次调用时生效，
+并行的 `deveco` 会话也绝不会被打扰。`dsh-connect-deveco refresh` 以只读方式
+验证交换，不触碰任何存储。
 
 ## 与 DeepSeek Harness 的集成
 
@@ -102,6 +137,8 @@ Node 的 `createDecipheriv` 类型是基类 `Decipher`，没有 `setAuthTag`；G
 | 模块 | 职责 |
 | --- | --- |
 | `src/credentials.ts` | 定位并解密磁盘上的凭据信封。 |
+| `src/refresh.ts` | 在网关处用会话 JWT 交换新的对话 token。 |
+| `src/token-source.ts` | 按请求供给 token：记忆化的存储读取加上自动刷新。 |
 | `src/api.ts` | 与网关通信：模型目录与 SSE 流式对话。 |
 | `src/catalog.ts` | 缓存目录，并合并并发的刷新请求。 |
 | `src/reasoning.ts` | 从正文流中切出内联的 `</think>` 推理。 |
@@ -162,7 +199,8 @@ Node 的 `createDecipheriv` 类型是基类 `Decipher`，没有 `setAuthTag`；G
 ## 诊断
 
 ```sh
-dsh-connect-deveco            # 状态：凭据、指纹、模型数量
+dsh-connect-deveco            # 状态：凭据、指纹、新鲜度、模型数量
+dsh-connect-deveco refresh    # 只读验证自动 token 刷新交换
 dsh-connect-deveco doctor     # 平台、网关、凭据路径
 dsh-connect-deveco --json     # 机器可读状态
 ```
@@ -179,7 +217,9 @@ CLI 从不打印 token——只打印 12 位十六进制的 SHA-256 指纹，足
   验证；CLI 也没有 Linux 版本。
 - **凭据布局未有文档**，是通过检查 CLI 自身文件得出的。未来 CLI 版本可能改变它；
   届时 `dsh-connect-deveco doctor` 会报 `NO_CREDENTIAL`，而 `deveco` 本身仍可用
-  ——这个组合就是需要重新推导布局的信号。
+  ——这个组合就是需要重新推导布局的信号。刷新端点同理：它从 CLI 二进制中还原、
+  并在真实网关上验证过，但网关一旦变更，会表现为 `REJECTED`/`MALFORMED` 的刷新
+  失败并回退到存储中的 token。
 - **模型 id 与配额属于 DevEco Code 账号**，而非本插件。目录只是建议性的：未列出
   的模型 id 依然会被路由，网关才是所提供模型的权威。
 - 并非目录中的每个模型都支持工具调用（`Qwen3_VL_235B_A22B_Instruct` 声明
@@ -191,12 +231,13 @@ CLI 从不打印 token——只打印 12 位十六进制的 SHA-256 指纹，足
 npm install
 npm run build       # tsc 产出声明 + tsdown 打包
 npm run typecheck
-npm test            # 82 个测试
+npm test            # 111 个测试
 ```
 
-测试覆盖：凭据信封往返（含篡改、错误密钥、过期与最新存储的选择）、网关响应解析、
-跨读取边界的 SSE 帧重组、HTTP 200 错误路径、目录缓存与失败回退，以及适配器双向的
-分块输出。
+测试覆盖：凭据信封往返（含篡改、错误密钥、过期与最新存储的选择）、token 刷新交换
+与供给路径（新鲜度、过期交换、失败回退）、网关响应解析（含流式路由的纯 JSON
+拒绝）、跨读取边界的 SSE 帧重组、HTTP 200 错误路径、目录缓存与失败回退、被拒
+token 的单次重试，以及适配器双向的分块输出。
 
 ## 许可证
 

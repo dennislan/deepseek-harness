@@ -325,6 +325,20 @@ describe('streamChat', () => {
     expect(captured.headers?.accept).toBe('text/event-stream')
   })
 
+  it('raises the in-band 4016 rejection when the streaming route answers plain JSON', async () => {
+    // A rejected token does not produce an SSE error frame: the route answers
+    // HTTP 200 with `content-type: application/json` and the failure body.
+    await expect(drain(streamChat({
+      accessToken: 'expired-token',
+      model: 'GLM-5.3',
+      messages: [{ role: 'user', content: 'hi' }],
+      fetchImpl: async () => new Response(
+        JSON.stringify({ errorCode: 4016, errorMsg: 'invalid accessToken.', session: {}, id: 'abc' }),
+        { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+      ),
+    }))).rejects.toMatchObject({ name: 'DevecoApiError', status: 401, errorCode: 4016 })
+  })
+
   it('sends tools and generation bounds when supplied', async () => {
     const captured: { body?: string } = {}
     await drain(streamChat({

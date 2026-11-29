@@ -517,12 +517,22 @@ function streamError(frame: string): DevecoApiError | undefined {
     const param = typeof error.param === 'object' && error.param !== null ? error.param as Record<string, unknown> : {}
     const original = typeof param.originalMessage === 'string' ? param.originalMessage : undefined
     const code = typeof error.code === 'string' || typeof error.code === 'number' ? error.code : undefined
+    // The stream carries the same authentication failures the JSON routes
+    // report inside a 200 body (`4016 invalid accessToken`); classifying them
+    // as 401 lets a caller attempt a token refresh instead of treating the
+    // turn as a provider fault.
+    if (code === '4016' || code === 4016 || /invalid accessToken/i.test(original ?? message)) {
+      return new DevecoApiError(401, 'DevEco Code rejected the access token. Re-run `deveco providers login` to refresh it.', code)
+    }
     return new DevecoApiError(
       502,
       `DevEco Code stream error: ${original ?? message}`,
       code,
     )
   } catch {
+    if (/invalid accessToken/i.test(data)) {
+      return new DevecoApiError(401, 'DevEco Code rejected the access token. Re-run `deveco providers login` to refresh it.')
+    }
     return new DevecoApiError(502, `DevEco Code stream error: ${data}`)
   }
 }
@@ -632,6 +642,16 @@ export async function* streamChat(request: ChatRequest): AsyncGenerator<ChatStre
   if (!response.ok) throw await toApiError(response)
   if (response.body === null) {
     throw new DevecoCredentialError('UNREADABLE', 'DevEco Code gateway returned no response body for a streaming request')
+  }
+  // A rejected token answers the streaming route with plain JSON inside HTTP
+  // 200 (`{"errorCode":4016,...}`, `content-type: application/json`) rather
+  // than an SSE stream, so it never reaches the error-frame detection below.
+  const contentType = response.headers.get('content-type') ?? ''
+  if (/application\/json/i.test(contentType)) {
+    const payload = (await response.json().catch(() => undefined)) as unknown
+    const failure = applicationError(payload)
+    if (failure !== undefined) throw failure
+    throw new DevecoApiError(502, 'DevEco Code answered the streaming route with JSON instead of an event stream')
   }
 
   for await (const frame of iterateSseFrames(response.body)) {

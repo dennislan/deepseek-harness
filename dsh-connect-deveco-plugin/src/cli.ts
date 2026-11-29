@@ -10,7 +10,8 @@
  */
 
 import { fetchModelCatalog, DEFAULT_BASE_URL } from './api.ts'
-import { fingerprint, processEnvironment, resolveCredential, DevecoCredentialError } from './credentials.ts'
+import { fingerprint, processEnvironment, resolveCredential, resolveJwtCredential, DevecoCredentialError } from './credentials.ts'
+import { refreshAccessToken } from './refresh.ts'
 
 /** Parsed invocation. */
 interface Invocation {
@@ -39,7 +40,7 @@ function parseArgs(argv: readonly string[]): Invocation {
  * @returns either the credential or a reported failure.
  */
 async function loadCredential(): Promise<
-  | { ok: true; accessToken: string; sourcePath: string; account?: unknown; timestampMs?: number }
+  | { ok: true; accessToken: string; sourcePath: string; account?: unknown; timestampMs?: number; expiresAtMs?: number }
   | { ok: false; code: string; message: string; searchedPaths: readonly string[] }
 > {
   try {
@@ -50,6 +51,7 @@ async function loadCredential(): Promise<
       sourcePath: credential.sourcePath,
       ...(credential.account !== undefined ? { account: credential.account } : {}),
       ...(credential.timestampMs !== undefined ? { timestampMs: credential.timestampMs } : {}),
+      ...(credential.expiresAtMs !== undefined ? { expiresAtMs: credential.expiresAtMs } : {}),
     }
   } catch (error) {
     if (error instanceof DevecoCredentialError) {
@@ -76,6 +78,7 @@ async function status(json: boolean): Promise<number> {
     return 1
   }
 
+  const freshness = describeFreshness(credential.expiresAtMs)
   let models: readonly { id: string; contextWindow: number }[] = []
   let catalogError: string | undefined
   try {
@@ -91,6 +94,8 @@ async function status(json: boolean): Promise<number> {
       source: credential.sourcePath,
       fingerprint: fingerprint(credential.accessToken),
       ...(credential.timestampMs !== undefined ? { writtenAt: new Date(credential.timestampMs).toISOString() } : {}),
+      ...(credential.expiresAtMs !== undefined ? { expiresAt: new Date(credential.expiresAtMs).toISOString() } : {}),
+      ...(freshness !== undefined ? { freshness } : {}),
       ...(credential.account !== undefined ? { account: credential.account } : {}),
     },
     ...(catalogError !== undefined
@@ -98,6 +103,51 @@ async function status(json: boolean): Promise<number> {
       : { models: models.map(model => ({ id: model.id, contextWindow: model.contextWindow })) }),
   })
   return catalogError === undefined ? 0 : 1
+}
+
+/**
+ * Classify a token expiry for the status report.
+ * @param expiresAtMs - expiry in epoch milliseconds, when known.
+ * @returns a short freshness label, or `undefined` when no expiry is declared.
+ */
+function describeFreshness(expiresAtMs: number | undefined): string | undefined {
+  if (expiresAtMs === undefined) return undefined
+  if (expiresAtMs > Date.now()) return `valid for ${Math.round((expiresAtMs - Date.now()) / 60_000)} min`
+  return `EXPIRED ${Math.round((Date.now() - expiresAtMs) / 60_000)} min ago — the harness refreshes it automatically; sign in again only if refresh fails`
+}
+
+/**
+ * Verify the automatic refresh exchange without writing any store: report
+ * whether the JWT in `token.enc` can still rotate into a fresh chat token.
+ * @param json - whether to emit JSON.
+ * @returns the process exit code.
+ */
+async function refreshCheck(json: boolean): Promise<number> {
+  try {
+    const jwt = await resolveJwtCredential(processEnvironment())
+    const refreshed = await refreshAccessToken(jwt.jwtToken, { baseUrl: DEFAULT_BASE_URL })
+    report(json, {
+      ok: true,
+      command: 'refresh',
+      jwtSource: jwt.sourcePath,
+      newTokenFingerprint: fingerprint(refreshed.accessToken),
+      ...(refreshed.refreshToken !== undefined ? { refreshTokenRotated: true } : {}),
+    })
+    return 0
+  } catch (error) {
+    if (error instanceof DevecoCredentialError) {
+      report(json, { ok: false, command: 'refresh', code: error.code, message: error.message, searchedPaths: error.searchedPaths })
+    } else {
+      report(json, {
+        ok: false,
+        command: 'refresh',
+        code: 'REFRESH_FAILED',
+        message: error instanceof Error ? error.message : String(error),
+        searchedPaths: [],
+      })
+    }
+    return 1
+  }
 }
 
 /**
@@ -153,6 +203,14 @@ function render(payload: Record<string, unknown>): string {
     return lines.join('\n')
   }
 
+  if (payload.command === 'refresh') {
+    lines.push('DevEco Code token refresh: OK')
+    lines.push(`  jwt source:  ${String(payload.jwtSource)}`)
+    lines.push(`  new token:   ${String(payload.newTokenFingerprint)} (fingerprint)`)
+    if (payload.refreshTokenRotated === true) lines.push('  refresh:     rotated')
+    return lines.join('\n')
+  }
+
   if (payload.command === 'doctor') {
     lines.push('DevEco Code doctor')
     lines.push(`  platform: ${String(payload.platform)}`)
@@ -195,6 +253,9 @@ switch (invocation.command) {
   case 'status':
     process.exitCode = await status(invocation.json)
     break
+  case 'refresh':
+    process.exitCode = await refreshCheck(invocation.json)
+    break
   case 'doctor':
     process.exitCode = await doctor(invocation.json)
     break
@@ -204,7 +265,8 @@ switch (invocation.command) {
       'dsh-connect-deveco — DevEco Code connectivity diagnostics\n\n'
       + 'Usage: dsh-connect-deveco <command> [--json]\n\n'
       + 'Commands:\n'
-      + '  status   report credential and advertised models (default)\n'
+      + '  status   report credential, freshness, and advertised models (default)\n'
+      + '  refresh  verify the automatic token refresh exchange (read-only)\n'
       + '  doctor   report credential locations and resolved source\n'
       + '  help     show this message\n',
     )

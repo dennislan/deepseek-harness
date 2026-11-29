@@ -39,6 +39,8 @@ import { createReasoningSplitter } from './reasoning.ts'
 import type { ReasoningSplitter } from './reasoning.ts'
 import type { ChatRequest, DevecoMessage, DevecoModel, DevecoToolDefinition } from './api.ts'
 import type { DevecoCredentialError } from './credentials.ts'
+import { isTokenRejectedError } from './refresh.ts'
+import type { TokenSource } from './token-source.ts'
 
 /** Constructor inputs the plugin owns. */
 export interface DevecoAdapterOptions {
@@ -48,6 +50,12 @@ export interface DevecoAdapterOptions {
   displayName: string
   /** Resolve the bearer token; called once per request so a rotated login is picked up without a restart. */
   resolveToken: () => Promise<string>
+  /**
+   * Exchange the session JWT for a fresh token, used once when the gateway
+   * rejects the supplied one. Omitting it keeps the previous behaviour of
+   * surfacing the rejection to the caller.
+   */
+  forceRefresh?: () => Promise<string>
   /**
    * Models to advertise, fetching the catalog when it is not already cached.
    *
@@ -109,9 +117,10 @@ function toModalities(modalities: readonly string[]): ModelModality[] {
 /**
  * Render one harness message into wire messages.
  *
- * A single harness message can require more than one wire message: assistant
- * tool calls and their results are separate `assistant` and `tool` messages on
- * the OpenAI wire format even though the harness keeps them as blocks.
+ * A single harness message can require more than one wire message: the harness
+ * delivers tool results as first-class `tool`-role messages whose `toolCallId`
+ * sits on the message, while the OpenAI wire format pairs every result with
+ * the assistant `tool_calls` turn it answers.
  *
  * @param message - the harness message.
  * @returns the wire messages it projects to.
@@ -126,9 +135,18 @@ function toWireMessages(message: GenerateOptions['messages'][number]): DevecoMes
     return text.length > 0 ? [{ role: 'system', content: text }] : []
   }
 
+  if (role === 'tool') {
+    // Tool-result messages answer one assistant call by id. The result body is
+    // the text content; non-text blocks project as tagged placeholders so the
+    // model still sees that something structured was returned.
+    const text = message.content
+      .map(inner => (inner.type === 'text' ? inner.text : `[${inner.type}]`))
+      .join('\n')
+    return [{ role: 'tool', tool_call_id: String(message.toolCallId), content: text }]
+  }
+
   if (role === 'user') {
     const parts: { type: 'text' | 'image_url'; text?: string; url?: string }[] = []
-    const toolResults: DevecoMessage[] = []
     for (const block of message.content) {
       switch (block.type) {
         case 'text':
@@ -140,32 +158,19 @@ function toWireMessages(message: GenerateOptions['messages'][number]): DevecoMes
           // placeholder text for offloaded images before the adapter runs.
           parts.push({ type: 'text', text: '[image omitted: this route accepts text only]' })
           break
-        case 'tool-result': {
-          const text = block.content
-            .map(inner => (inner.type === 'text' ? inner.text : `[${inner.type}]`))
-            .join('\n')
-          toolResults.push({ role: 'tool', tool_call_id: String(block.toolCallId), content: text })
-          break
-        }
         default:
           // Unknown merge-extensible block types carry no wire projection.
           break
       }
     }
-    const wire: DevecoMessage[] = []
-    // Tool results must precede the text that follows them, so the model reads
-    // the observation before the user's next instruction.
-    wire.push(...toolResults)
-    if (parts.length > 0) {
-      const onlyText = parts.every(part => part.type === 'text')
-      const content = onlyText
-        ? parts.map(part => part.text ?? '').join('')
-        : parts.map(part => (part.type === 'text'
-          ? { type: 'text' as const, text: part.text ?? '' }
-          : { type: 'image_url' as const, image_url: { url: part.url ?? '' } }))
-      wire.push({ role: 'user', content })
-    }
-    return wire
+    if (parts.length === 0) return []
+    const onlyText = parts.every(part => part.type === 'text')
+    const content = onlyText
+      ? parts.map(part => part.text ?? '').join('')
+      : parts.map(part => (part.type === 'text'
+        ? { type: 'text' as const, text: part.text ?? '' }
+        : { type: 'image_url' as const, image_url: { url: part.url ?? '' } }))
+    return [{ role: 'user', content }]
   }
 
   // Assistant turn: reasoning is intentionally dropped. The gateway produced
@@ -295,10 +300,43 @@ export class DevecoAdapter extends LlmAdapter {
 
   /**
    * Stream one model call from the DevEco Code gateway.
+   *
+   * A token the gateway rejects in-band (the `4016`/`5002` unauthenticated
+   * failures carried inside HTTP 200) is retried once with a freshly exchanged
+   * token, so an expired credential repairs itself mid-request instead of
+   * surfacing as an empty turn. The retry only runs when a refresh hook was
+   * supplied, and it is single-shot: a rejection of the fresh token is raised.
+   *
    * @param options - the assembled request; `options.signal` is honored.
    * @returns harness stream chunks.
    */
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const request = await this.buildRequest(options)
+    try {
+      yield* this.streamTurn(request)
+    } catch (error) {
+      if (this.options.forceRefresh === undefined || !isTokenRejectedError(error)) throw error
+      this.options.onWarning?.(`DevEco Code rejected the access token; attempting a token refresh`)
+      let refreshed: string
+      try {
+        refreshed = await this.options.forceRefresh()
+      } catch (refreshError) {
+        this.options.onWarning?.(
+          `token refresh failed: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}`,
+        )
+        throw error
+      }
+      if (refreshed === request.accessToken) throw error
+      yield* this.streamTurn({ ...request, accessToken: refreshed })
+    }
+  }
+
+  /**
+   * Assemble the wire request, resolving the token first.
+   * @param options - the harness request.
+   * @returns the gateway request with a resolved bearer token.
+   */
+  private async buildRequest(options: GenerateOptions): Promise<ChatRequest> {
     let accessToken: string
     try {
       accessToken = await this.options.resolveToken()
@@ -324,7 +362,7 @@ export class DevecoAdapter extends LlmAdapter {
     }
     for (const message of options.messages) messages.push(...toWireMessages(message))
 
-    const request: ChatRequest = {
+    return {
       model: options.model,
       messages,
       accessToken,
@@ -335,7 +373,14 @@ export class DevecoAdapter extends LlmAdapter {
       ...(this.options.fetchImpl !== undefined ? { fetchImpl: this.options.fetchImpl } : {}),
       ...(toWireTools(options.tools).length > 0 ? { tools: toWireTools(options.tools) } : {}),
     }
+  }
 
+  /**
+   * Stream one gateway turn into harness chunks.
+   * @param request - the assembled gateway request.
+   * @returns harness stream chunks for this turn.
+   */
+  private async *streamTurn(request: ChatRequest): AsyncGenerator<StreamChunk> {
     const state: TurnState = {
       nextIndex: 0,
       text: '',

@@ -120,6 +120,88 @@ function frame(payload: unknown, id: number): string {
 /** A minimal successful turn, so request-translation tests need no real content. */
 const OK_FRAME = frame({ choices: [{ delta: { content: 'thinking</think>ok' } }] }, 0)
 
+/** The gateway's in-band unauthenticated failure, carried inside HTTP 200. */
+const REJECT_FRAME = `event: error\ndata: ${JSON.stringify({ error: { code: '4016', message: 'invalid accessToken.' } })}\n\n`
+
+describe('token refresh retry', () => {
+  it('retries once with a refreshed token when the gateway rejects the supplied one', async () => {
+    const tokens = ['stale-token']
+    const requests: string[] = []
+    const adapter = new DevecoAdapter({
+      registryKey: 'deveco',
+      displayName: 'DevEco Code',
+      resolveToken: async () => tokens[0] ?? 'stale-token',
+      forceRefresh: async () => {
+        const fresh = 'fresh-token'
+        tokens[0] = fresh
+        return fresh
+      },
+      listCatalog: async () => CATALOG,
+      fetchImpl: async (_input, init) => {
+        requests.push(String(new Headers(init?.headers).get('authorization')))
+        const rejected = requests.length === 1
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(rejected ? REJECT_FRAME : OK_FRAME))
+              controller.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+    })
+    const chunks = await collect(adapter)
+    expect(requests).toEqual(['Bearer stale-token', 'Bearer fresh-token'])
+    expect(chunks.some(chunk => chunk.type === 'text-delta')).toBe(true)
+    expect(chunks[chunks.length - 1]?.type).toBe('finish')
+  })
+
+  it('raises the rejection when no refresh hook is supplied', async () => {
+    const adapter = new DevecoAdapter({
+      registryKey: 'deveco',
+      displayName: 'DevEco Code',
+      resolveToken: async () => 'stale-token',
+      listCatalog: async () => CATALOG,
+      fetchImpl: async () => new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(REJECT_FRAME))
+            controller.close()
+          },
+        }),
+        { status: 200 },
+      ),
+    })
+    await expect(collect(adapter)).rejects.toThrow(/rejected the access token/)
+  })
+
+  it('does not retry when the refreshed token equals the rejected one', async () => {
+    const requests: string[] = []
+    const adapter = new DevecoAdapter({
+      registryKey: 'deveco',
+      displayName: 'DevEco Code',
+      resolveToken: async () => 'same-token',
+      forceRefresh: async () => 'same-token',
+      listCatalog: async () => CATALOG,
+      fetchImpl: async (_input, init) => {
+        requests.push(String(new Headers(init?.headers).get('authorization')))
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(REJECT_FRAME))
+              controller.close()
+            },
+          }),
+          { status: 200 },
+        )
+      },
+    })
+    await expect(collect(adapter)).rejects.toThrow(/rejected the access token/)
+    expect(requests).toEqual(['Bearer same-token'])
+  })
+})
+
 describe('providerInfo and listModels', () => {
   it('reports the configured display name', () => {
     expect(adapterFor(OK_FRAME).providerInfo('deveco')).toEqual({ id: 'deveco', name: 'DevEco Code' })
@@ -189,11 +271,14 @@ describe('request translation', () => {
       content: [{ type: 'tool-call', id: 'call_1' as never, name: 'read', arguments: '{"path":"/x"}' }],
       source: { kind: 'model' },
     } as unknown as Message
+    // The harness delivers tool results as first-class `tool`-role messages
+    // whose `toolCallId` sits on the message.
     const result = {
       id: 't1' as Message['id'],
-      role: 'user',
-      content: [{ type: 'tool-result', toolCallId: 'call_1' as never, content: [{ type: 'text', text: 'contents' }] }],
-      source: { kind: 'user' },
+      role: 'tool',
+      content: [{ type: 'text', text: 'contents' }],
+      toolCallId: 'call_1' as never,
+      source: { kind: 'tool', callId: 'call_1' as never },
     } as unknown as Message
     await collect(adapterFor(OK_FRAME, capture), options({ messages: [user('go'), assistant, result] }))
     const messages = capture.request?.messages as Record<string, unknown>[]

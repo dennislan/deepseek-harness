@@ -1,7 +1,7 @@
 {
   "name": "dsh-connect-deveco",
-  "version": "0.1.0",
-  "description": "Connect locally signed-in DevEco Code (deveco CLI) models to DeepSeek Harness",
+  "version": "1.0.0",
+  "description": "v1.0.0 (2026-11-24) — Connect locally signed-in DevEco Code (deveco CLI) models to DeepSeek Harness. Developed by Dennis.",
   "type": "module",
   "main": "lib/host.js",
   "types": "lib/types/host.d.ts",
@@ -32,11 +32,13 @@
     "lib/**/*.js",
     "lib/**/*.js.map",
     "lib/**/*.d.ts",
+    "icon.webp",
     "cordis.patch.yml",
     "README.md",
     "README.zh.md",
     "LICENSE"
   ],
+  "icon": "./icon.webp",
   "license": "MIT",
   "engines": {
     "node": ">=22"
