@@ -558,6 +558,7 @@ describe('auditStartupEntries', () => {
   const requiredIds = [
     'agent-loop',
     'webserver',
+    'web-runtime',
     'modules',
     'connection',
     'headless-runner',
@@ -797,7 +798,7 @@ describe('auditStartupEntries', () => {
     ]), NAME, warn).catch((error: unknown) => error)
     expect(error).toBeInstanceOf(StartupError)
     expect((error as Error).message).toMatchInlineSnapshot(`
-      "dsh-test-bin: startup failed: 2 required plugins did not activate
+      "dsh-test-bin: startup failed: 3 required plugins did not activate
 
       Failed plugins (1):
         webserver (required)
@@ -806,10 +807,10 @@ describe('auditStartupEntries', () => {
               at Server.listen (node:net:1:2)
 
       Plugins waiting for services (3):
-        Plugin                 Missing services
-        connection (required)  webRuntime
-        web-runtime            webServer
-        unknown                unknown"
+        Plugin                  Missing services
+        web-runtime (required)  webServer
+        connection (required)   webRuntime
+        unknown                 unknown"
     `)
     expect(warn).not.toHaveBeenCalled()
   })
