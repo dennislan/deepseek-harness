@@ -1,0 +1,33 @@
+# dsh-connect-opencode bundle patch
+#
+# One row: registers the `opencode` provider route on ctx.llm and serves it from
+# the OpenCode inference gateway (https://opencode.ai/inference/openai/v1), whose
+# free tier needs no account. The model catalog is read from the public
+# `/inference/v1/models` endpoint, so free models appear in the picker as soon
+# as the row loads.
+#
+# The row ships enabled, so installing the bundle makes the route available
+# without a second edit. Disable or reconfigure it from your profile's
+# cordis.patch.yml:
+#
+#   - id: dsh-connect-opencode
+#     disabled: true                      # turn the route off
+#
+#   - id: dsh-connect-opencode
+#     config:
+#       displayName: OpenCode Free
+#       baseUrl: https://opencode.ai/inference/openai/v1
+#       catalogTtlSeconds: 900
+#       requestTimeoutSeconds: 300
+#       freeOnly: true                    # advertise only zero-price models
+#       models: ['deepseek-v4.1-flash-free']   # advertise instead of discovering
+#
+# Every field is optional. With an empty config the row uses the gateway's own
+# free tier and discovers the catalog from the gateway. `opencode auth login` is
+# never required: the free tier authenticates with the gateway's public token.
+
+- insert:
+    - id: dsh-connect-opencode
+      name: 'dsh-connect-opencode'
+      disabled: false
+      config: {}
